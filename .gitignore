@@ -1,0 +1,30 @@
+# Archives
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.rar
+
+# Logs
+*.log
+vps-init-*.log
+
+# Backups and temporaries
+*.bak
+*.bak.*
+*.tmp
+*.swp
+*.swo
+*~
+
+# OS-specific
+.DS_Store
+Thumbs.db
+
+# Editor
+.vscode/
+.idea/
+*.sublime-*
+
+# Local deployment artifacts
+/srv/
