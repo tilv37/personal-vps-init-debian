@@ -7,19 +7,42 @@ IFS=$'\n\t'
 umask 027
 
 readonly SCRIPT_VERSION="1.0.0"
-readonly NPM_IMAGE="jc21/nginx-proxy-manager:2.15.1"
-readonly SERVICE_ROOT="/srv/docker"
-readonly NPM_DIR="${SERVICE_ROOT}/npm"
+readonly DEFAULT_NPM_IMAGE="jc21/nginx-proxy-manager:2.15.1"
+readonly DEFAULT_SERVICE_ROOT="/srv/docker"
+readonly DEFAULT_PROXY_NETWORK="proxy"
+NPM_IMAGE="$DEFAULT_NPM_IMAGE"
+SERVICE_ROOT="$DEFAULT_SERVICE_ROOT"
+PROXY_NETWORK="$DEFAULT_PROXY_NETWORK"
+NPM_DIR="${SERVICE_ROOT}/npm"
 NPM_COMPOSE_FILE="${NPM_DIR}/compose.yaml"
-readonly PROXY_NETWORK="proxy"
 readonly SWAP_FILE="/swapfile"
-readonly SWAP_SIZE_MB=2048
+readonly DEFAULT_SWAP_SIZE_MB=2048
+SWAP_SIZE_MB="$DEFAULT_SWAP_SIZE_MB"
 readonly LOG_DIR="/var/log"
 readonly FIREWALL_CONFIG="/etc/default/vps-firewall"
 readonly FIREWALL_HELPER="/usr/local/sbin/vps-firewall"
 readonly OH_MY_ZSH_REPOSITORY="https://github.com/ohmyzsh/ohmyzsh.git"
 
 ASSUME_YES=false
+RUN_FULL_UPGRADE=true
+DEPLOY_NPM=true
+TIMEZONE="UTC"
+SYSTEM_LOCALE="en_US.UTF-8"
+POST_INIT_SSH_LOCKDOWN=false
+POST_INIT_ADMIN_USER=""
+POST_INIT_SSH_PUBKEY=""
+FIREWALL_HOST_IPV4_TCP_PORTS="80 443"
+FIREWALL_HOST_IPV4_UDP_PORTS=""
+FIREWALL_HOST_IPV6_TCP_PORTS=""
+FIREWALL_HOST_IPV6_UDP_PORTS=""
+FIREWALL_DOCKER_IPV4_TCP_PORTS="80 443"
+FIREWALL_DOCKER_IPV4_UDP_PORTS=""
+FIREWALL_DOCKER_IPV6_TCP_PORTS=""
+FIREWALL_DOCKER_IPV6_UDP_PORTS=""
+FIREWALL_PUBLIC_INTERFACES=""
+SUBCOMMAND="init"
+CONFIG_FILE=""
+WRITE_CONFIG_FILE=""
 LOG_FILE=""
 TARGET_USER="root"
 TARGET_HOME="/root"
@@ -29,25 +52,74 @@ STEP="启动"
 
 usage() {
     cat <<'EOF'
-用法: ./vps-init.sh [选项]
+用法: ./vps-init.sh [init|harden-ssh] [选项]
 
 为 amd64 Debian 12/13 初始化个人 Docker VPS，并部署 Nginx Proxy Manager。
 
+子命令:
+  init            初始化 VPS（默认）
+  harden-ssh      仅执行 SSH 后置加固向导
+
 选项:
-  -y, --yes      跳过执行前的确认（仍执行所有安全检查）
-  -h, --help     显示帮助
-  -V, --version  显示版本
+  -y, --yes                 跳过执行前的确认（仍执行所有安全检查）
+  --config <file>           从配置文件读取参数
+  --write-config <file>     将本次参数写入配置文件
+  -h, --help                显示帮助
+  -V, --version             显示版本
 EOF
 }
 
-for arg in "$@"; do
-    case "$arg" in
-        -y|--yes) ASSUME_YES=true ;;
-        -h|--help) usage; exit 0 ;;
-        -V|--version) printf '%s\n' "$SCRIPT_VERSION"; exit 0 ;;
-        *) printf '未知参数: %s\n' "$arg" >&2; usage >&2; exit 2 ;;
-    esac
-done
+refresh_paths() {
+    NPM_DIR="${SERVICE_ROOT}/npm"
+    NPM_COMPOSE_FILE="${NPM_DIR}/compose.yaml"
+}
+
+parse_args() {
+    local args=()
+    while (( $# > 0 )); do
+        case "$1" in
+            init|harden-ssh)
+                SUBCOMMAND="$1"
+                shift
+                ;;
+            -y|--yes)
+                ASSUME_YES=true
+                shift
+                ;;
+            --config)
+                [[ $# -ge 2 ]] || die "--config 需要文件路径参数。"
+                CONFIG_FILE="$2"
+                shift 2
+                ;;
+            --write-config)
+                [[ $# -ge 2 ]] || die "--write-config 需要文件路径参数。"
+                WRITE_CONFIG_FILE="$2"
+                shift 2
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            -V|--version)
+                printf '%s\n' "$SCRIPT_VERSION"
+                exit 0
+                ;;
+            --)
+                shift
+                while (( $# > 0 )); do
+                    args+=("$1")
+                    shift
+                done
+                ;;
+            *)
+                args+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    (( ${#args[@]} == 0 )) || die "未知参数: $(join_by ' ' "${args[@]}")"
+}
 
 if (( EUID != 0 )); then
     if command -v sudo >/dev/null 2>&1; then
@@ -80,6 +152,212 @@ trap on_error ERR
 set_step() {
     STEP="$1"
     log "$STEP"
+}
+
+parse_bool() {
+    local value="${1:-}"
+    case "${value,,}" in
+        1|yes|y|true|on) return 0 ;;
+        0|no|n|false|off) return 1 ;;
+        *) die "无法识别布尔值: $value" ;;
+    esac
+}
+
+validate_port_list() {
+    local value="${1:-}"
+    local port
+    local saved_ifs="$IFS"
+    IFS=' '
+    for port in $value; do
+        [[ -z "$port" ]] && continue
+        [[ "$port" =~ ^[0-9]+$ ]] && (( port >= 1 && port <= 65535 )) \
+            || die "端口列表中存在非法端口: $port"
+    done
+    IFS="$saved_ifs"
+}
+
+load_config_file() {
+    local file="$1"
+    [[ -r "$file" ]] || die "配置文件不可读: $file"
+
+    # shellcheck disable=SC1090
+    source "$file"
+
+    [[ -n "${CFG_SWAP_SIZE_MB:-}" ]] && SWAP_SIZE_MB="$CFG_SWAP_SIZE_MB"
+    if [[ -n "${CFG_RUN_FULL_UPGRADE:-}" ]]; then
+        if parse_bool "$CFG_RUN_FULL_UPGRADE"; then RUN_FULL_UPGRADE=true; else RUN_FULL_UPGRADE=false; fi
+    fi
+    if [[ -n "${CFG_DEPLOY_NPM:-}" ]]; then
+        if parse_bool "$CFG_DEPLOY_NPM"; then DEPLOY_NPM=true; else DEPLOY_NPM=false; fi
+    fi
+    [[ -n "${CFG_TIMEZONE:-}" ]] && TIMEZONE="$CFG_TIMEZONE"
+    [[ -n "${CFG_SYSTEM_LOCALE:-}" ]] && SYSTEM_LOCALE="$CFG_SYSTEM_LOCALE"
+    [[ -n "${CFG_SERVICE_ROOT:-}" ]] && SERVICE_ROOT="$CFG_SERVICE_ROOT"
+    [[ -n "${CFG_PROXY_NETWORK:-}" ]] && PROXY_NETWORK="$CFG_PROXY_NETWORK"
+    [[ -n "${CFG_NPM_IMAGE:-}" ]] && NPM_IMAGE="$CFG_NPM_IMAGE"
+    if [[ -n "${CFG_POST_INIT_SSH_LOCKDOWN:-}" ]]; then
+        if parse_bool "$CFG_POST_INIT_SSH_LOCKDOWN"; then
+            POST_INIT_SSH_LOCKDOWN=true
+        else
+            POST_INIT_SSH_LOCKDOWN=false
+        fi
+    fi
+    [[ -n "${CFG_POST_INIT_ADMIN_USER:-}" ]] && POST_INIT_ADMIN_USER="$CFG_POST_INIT_ADMIN_USER"
+    [[ -n "${CFG_POST_INIT_SSH_PUBKEY:-}" ]] && POST_INIT_SSH_PUBKEY="$CFG_POST_INIT_SSH_PUBKEY"
+
+    [[ -n "${CFG_FIREWALL_HOST_IPV4_TCP_PORTS:-}" ]] && FIREWALL_HOST_IPV4_TCP_PORTS="$CFG_FIREWALL_HOST_IPV4_TCP_PORTS"
+    [[ -n "${CFG_FIREWALL_HOST_IPV4_UDP_PORTS:-}" ]] && FIREWALL_HOST_IPV4_UDP_PORTS="$CFG_FIREWALL_HOST_IPV4_UDP_PORTS"
+    [[ -n "${CFG_FIREWALL_HOST_IPV6_TCP_PORTS:-}" ]] && FIREWALL_HOST_IPV6_TCP_PORTS="$CFG_FIREWALL_HOST_IPV6_TCP_PORTS"
+    [[ -n "${CFG_FIREWALL_HOST_IPV6_UDP_PORTS:-}" ]] && FIREWALL_HOST_IPV6_UDP_PORTS="$CFG_FIREWALL_HOST_IPV6_UDP_PORTS"
+    [[ -n "${CFG_FIREWALL_DOCKER_IPV4_TCP_PORTS:-}" ]] && FIREWALL_DOCKER_IPV4_TCP_PORTS="$CFG_FIREWALL_DOCKER_IPV4_TCP_PORTS"
+    [[ -n "${CFG_FIREWALL_DOCKER_IPV4_UDP_PORTS:-}" ]] && FIREWALL_DOCKER_IPV4_UDP_PORTS="$CFG_FIREWALL_DOCKER_IPV4_UDP_PORTS"
+    [[ -n "${CFG_FIREWALL_DOCKER_IPV6_TCP_PORTS:-}" ]] && FIREWALL_DOCKER_IPV6_TCP_PORTS="$CFG_FIREWALL_DOCKER_IPV6_TCP_PORTS"
+    [[ -n "${CFG_FIREWALL_DOCKER_IPV6_UDP_PORTS:-}" ]] && FIREWALL_DOCKER_IPV6_UDP_PORTS="$CFG_FIREWALL_DOCKER_IPV6_UDP_PORTS"
+    [[ -n "${CFG_FIREWALL_PUBLIC_INTERFACES:-}" ]] && FIREWALL_PUBLIC_INTERFACES="$CFG_FIREWALL_PUBLIC_INTERFACES"
+
+    [[ "$SWAP_SIZE_MB" =~ ^[0-9]+$ ]] || die "CFG_SWAP_SIZE_MB 必须为数字。"
+    (( SWAP_SIZE_MB >= 0 )) || die "CFG_SWAP_SIZE_MB 不能小于 0。"
+
+    validate_port_list "$FIREWALL_HOST_IPV4_TCP_PORTS"
+    validate_port_list "$FIREWALL_HOST_IPV4_UDP_PORTS"
+    validate_port_list "$FIREWALL_HOST_IPV6_TCP_PORTS"
+    validate_port_list "$FIREWALL_HOST_IPV6_UDP_PORTS"
+    validate_port_list "$FIREWALL_DOCKER_IPV4_TCP_PORTS"
+    validate_port_list "$FIREWALL_DOCKER_IPV4_UDP_PORTS"
+    validate_port_list "$FIREWALL_DOCKER_IPV6_TCP_PORTS"
+    validate_port_list "$FIREWALL_DOCKER_IPV6_UDP_PORTS"
+
+    refresh_paths
+}
+
+write_config_file() {
+    local file="$1"
+    set_step "写入配置文件"
+    install_content "$file" 0600 <<EOF
+# Generated by vps-init.sh ${SCRIPT_VERSION}
+CFG_SWAP_SIZE_MB=${SWAP_SIZE_MB}
+CFG_RUN_FULL_UPGRADE=${RUN_FULL_UPGRADE}
+CFG_DEPLOY_NPM=${DEPLOY_NPM}
+CFG_TIMEZONE=${TIMEZONE}
+CFG_SYSTEM_LOCALE=${SYSTEM_LOCALE}
+CFG_SERVICE_ROOT=${SERVICE_ROOT}
+CFG_PROXY_NETWORK=${PROXY_NETWORK}
+CFG_NPM_IMAGE=${NPM_IMAGE}
+CFG_FIREWALL_HOST_IPV4_TCP_PORTS="${FIREWALL_HOST_IPV4_TCP_PORTS}"
+CFG_FIREWALL_HOST_IPV4_UDP_PORTS="${FIREWALL_HOST_IPV4_UDP_PORTS}"
+CFG_FIREWALL_HOST_IPV6_TCP_PORTS="${FIREWALL_HOST_IPV6_TCP_PORTS}"
+CFG_FIREWALL_HOST_IPV6_UDP_PORTS="${FIREWALL_HOST_IPV6_UDP_PORTS}"
+CFG_FIREWALL_DOCKER_IPV4_TCP_PORTS="${FIREWALL_DOCKER_IPV4_TCP_PORTS}"
+CFG_FIREWALL_DOCKER_IPV4_UDP_PORTS="${FIREWALL_DOCKER_IPV4_UDP_PORTS}"
+CFG_FIREWALL_DOCKER_IPV6_TCP_PORTS="${FIREWALL_DOCKER_IPV6_TCP_PORTS}"
+CFG_FIREWALL_DOCKER_IPV6_UDP_PORTS="${FIREWALL_DOCKER_IPV6_UDP_PORTS}"
+CFG_FIREWALL_PUBLIC_INTERFACES="${FIREWALL_PUBLIC_INTERFACES}"
+CFG_POST_INIT_SSH_LOCKDOWN=${POST_INIT_SSH_LOCKDOWN}
+CFG_POST_INIT_ADMIN_USER=${POST_INIT_ADMIN_USER}
+CFG_POST_INIT_SSH_PUBKEY='${POST_INIT_SSH_PUBKEY}'
+EOF
+    info "已写入配置文件: $file"
+}
+
+prompt_default() {
+    local prompt="$1"
+    local default="$2"
+    local value
+    read -r -p "$prompt [$default]: " value
+    if [[ -z "$value" ]]; then
+        printf '%s' "$default"
+    else
+        printf '%s' "$value"
+    fi
+}
+
+prompt_yes_no() {
+    local prompt="$1"
+    local default="$2"
+    local value
+    while true; do
+        read -r -p "$prompt [$default]: " value
+        value="${value:-$default}"
+        case "${value,,}" in
+            y|yes) return 0 ;;
+            n|no) return 1 ;;
+            *) warn "请输入 yes 或 no。" ;;
+        esac
+    done
+}
+
+prompt_admin_user() {
+    local value
+    while true; do
+        read -r -p "输入用于 SSH 锁定的管理员用户名: " value
+        [[ -n "$value" ]] || { warn "用户名不能为空。"; continue; }
+        if [[ "$value" =~ ^[a-z_][a-z0-9_-]*[$]?$ ]]; then
+            POST_INIT_ADMIN_USER="$value"
+            return 0
+        fi
+        warn "用户名格式无效，例如 admin。"
+    done
+}
+
+prompt_pubkey() {
+    local value
+    while true; do
+        read -r -p "粘贴 SSH 公钥（单行）: " value
+        [[ -n "$value" ]] || { warn "公钥不能为空。"; continue; }
+        if [[ "$value" =~ ^(ssh-(ed25519|rsa)|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com)[[:space:]]+[A-Za-z0-9+/=]+([[:space:]].*)?$ ]]; then
+            POST_INIT_SSH_PUBKEY="$value"
+            return 0
+        fi
+        warn "公钥格式看起来无效，请粘贴完整单行公钥。"
+    done
+}
+
+interactive_wizard() {
+    set_step "交互式参数向导"
+    [[ -t 0 ]] || die "当前不是交互终端，无法执行向导。请使用 --config 或 --yes。"
+
+    RUN_FULL_UPGRADE=true
+    DEPLOY_NPM=true
+
+    local value
+    if prompt_yes_no "是否执行 apt full-upgrade" "yes"; then RUN_FULL_UPGRADE=true; else RUN_FULL_UPGRADE=false; fi
+    value="$(prompt_default "Swap 大小（MB，0 表示跳过创建）" "$SWAP_SIZE_MB")"
+    [[ "$value" =~ ^[0-9]+$ ]] || die "Swap 大小必须是数字。"
+    SWAP_SIZE_MB="$value"
+    TIMEZONE="$(prompt_default "时区" "$TIMEZONE")"
+    SYSTEM_LOCALE="$(prompt_default "Locale" "$SYSTEM_LOCALE")"
+    SERVICE_ROOT="$(prompt_default "服务根目录" "$SERVICE_ROOT")"
+    PROXY_NETWORK="$(prompt_default "Docker 反代网络名" "$PROXY_NETWORK")"
+
+    FIREWALL_HOST_IPV4_TCP_PORTS="$(prompt_default "主机 IPv4 TCP 放行端口（空格分隔）" "$FIREWALL_HOST_IPV4_TCP_PORTS")"
+    FIREWALL_DOCKER_IPV4_TCP_PORTS="$(prompt_default "Docker IPv4 TCP 放行端口（空格分隔）" "$FIREWALL_DOCKER_IPV4_TCP_PORTS")"
+    validate_port_list "$FIREWALL_HOST_IPV4_TCP_PORTS"
+    validate_port_list "$FIREWALL_DOCKER_IPV4_TCP_PORTS"
+
+    if prompt_yes_no "是否部署 Nginx Proxy Manager" "yes"; then
+        DEPLOY_NPM=true
+        NPM_IMAGE="$(prompt_default "NPM 镜像版本" "$NPM_IMAGE")"
+    else
+        DEPLOY_NPM=false
+    fi
+
+    if prompt_yes_no "初始化完成后是否执行 SSH 锁定（禁用 root 和密码登录）" "no"; then
+        POST_INIT_SSH_LOCKDOWN=true
+        prompt_admin_user
+        prompt_pubkey
+    else
+        POST_INIT_SSH_LOCKDOWN=false
+        POST_INIT_ADMIN_USER=""
+        POST_INIT_SSH_PUBKEY=""
+    fi
+
+    if [[ -z "$WRITE_CONFIG_FILE" ]]; then
+        if prompt_yes_no "是否把当前参数保存为配置文件" "yes"; then
+            WRITE_CONFIG_FILE="$(prompt_default "配置文件路径" "./vps-init.config")"
+        fi
+    fi
+
+    refresh_paths
 }
 
 command_exists() {
@@ -260,9 +538,17 @@ show_summary() {
     printf '\n\033[1;36m========== 初始化配置摘要 ==========\033[0m\n'
     printf '系统              : %s / %s\n' "$PRETTY_NAME" "$(dpkg --print-architecture)"
     printf '管理当前用户      : %s（不创建或删除账号）\n' "$TARGET_USER"
-    printf '时区 / Locale     : UTC / en_US.UTF-8\n'
-    printf '首次升级          : apt full-upgrade，不自动重启\n'
-    printf 'Swap              : 无现有 Swap 时创建 2 GB，swappiness=10\n'
+    printf '时区 / Locale     : %s / %s\n' "$TIMEZONE" "$SYSTEM_LOCALE"
+    if "$RUN_FULL_UPGRADE"; then
+        printf '首次升级          : apt full-upgrade，不自动重启\n'
+    else
+        printf '首次升级          : 跳过 full-upgrade（仅安装所需软件包）\n'
+    fi
+    if (( SWAP_SIZE_MB > 0 )); then
+        printf 'Swap              : 无现有 Swap 时创建 %s MB，swappiness=10\n' "$SWAP_SIZE_MB"
+    else
+        printf 'Swap              : 跳过创建 Swap，仅设置 swappiness=10\n'
+    fi
     printf 'SSH 端口          : %s\n' "$(join_by ', ' "${SSH_PORTS[@]}")"
     if "$SSH_KEY_VERIFIED"; then
         printf 'SSH 加固          : 启用（保留密码登录，同时启用公钥登录）\n'
@@ -277,8 +563,17 @@ show_summary() {
     printf 'Docker 公网端口   : 仅允许 IPv4 TCP 80/443\n'
     printf '交互 Shell         : Zsh + Oh My Zsh（robbyrussell；git/docker/docker-compose）\n'
     printf '服务目录          : %s（归 %s 管理）\n' "$SERVICE_ROOT" "$TARGET_USER"
-    printf 'NPM                : %s / SQLite / proxy 网络\n' "$NPM_IMAGE"
-    printf 'NPM 管理端口      : 127.0.0.1:81（仅通过 SSH 隧道访问）\n'
+    if "$DEPLOY_NPM"; then
+        printf 'NPM                : %s / SQLite / %s 网络\n' "$NPM_IMAGE" "$PROXY_NETWORK"
+        printf 'NPM 管理端口      : 127.0.0.1:81（仅通过 SSH 隧道访问）\n'
+    else
+        printf 'NPM                : 跳过部署\n'
+    fi
+    if "$POST_INIT_SSH_LOCKDOWN"; then
+        printf 'SSH 锁定          : 末尾执行（禁用 root 和密码登录）\n'
+    else
+        printf 'SSH 锁定          : 不执行\n'
+    fi
     printf '不包含             : hostname 修改、备份、监控、VPN/代理服务、自动容器更新\n'
     printf '日志               : %s\n' "$LOG_FILE"
     printf '\n\033[1;33m注意: apt full-upgrade 和软件包变更无法由脚本自动回滚。\033[0m\n'
@@ -294,6 +589,16 @@ show_summary() {
 configure_swap() {
     set_step "配置 Swap"
     local active_swap
+    if (( SWAP_SIZE_MB == 0 )); then
+        info "根据配置跳过 Swap 创建。"
+        install_content /etc/sysctl.d/20-vps-swap.conf 0644 <<'EOF'
+# Managed by vps-init.sh
+vm.swappiness = 10
+EOF
+        sysctl -q -p /etc/sysctl.d/20-vps-swap.conf
+        return 0
+    fi
+
     active_swap="$(swapon --noheadings --show=NAME 2>/dev/null || true)"
     if [[ -n "$active_swap" ]]; then
         info "检测到已启用 Swap，保留现状: $(tr '\n' ' ' <<<"$active_swap")"
@@ -355,7 +660,11 @@ upgrade_and_install_packages() {
     export NEEDRESTART_MODE=a
 
     apt-get update
-    apt-get full-upgrade -y
+    if "$RUN_FULL_UPGRADE"; then
+        apt-get full-upgrade -y
+    else
+        info "按配置跳过 apt full-upgrade。"
+    fi
 
     apt_install_available \
         ca-certificates curl wget gnupg git vim tmux jq rsync unzip zip tree lsof \
@@ -406,16 +715,19 @@ EOF
 
 configure_locale_and_time() {
     set_step "配置时区、Locale 与时间同步"
-    timedatectl set-timezone UTC
-    if ! grep -Eq '^en_US\.UTF-8 UTF-8$' /etc/locale.gen; then
-        sed -i -E 's/^# *en_US\.UTF-8 UTF-8$/en_US.UTF-8 UTF-8/' /etc/locale.gen
-        grep -Eq '^en_US\.UTF-8 UTF-8$' /etc/locale.gen \
-            || printf 'en_US.UTF-8 UTF-8\n' >> /etc/locale.gen
+    timedatectl set-timezone "$TIMEZONE"
+    local locale_line="${SYSTEM_LOCALE} UTF-8"
+    local locale_regex
+    locale_regex="^${SYSTEM_LOCALE//./\\.} UTF-8$"
+    if ! grep -Eq "$locale_regex" /etc/locale.gen; then
+        sed -i -E "s/^# *${SYSTEM_LOCALE//./\\.} UTF-8$/${SYSTEM_LOCALE} UTF-8/" /etc/locale.gen
+        grep -Eq "$locale_regex" /etc/locale.gen \
+            || printf '%s\n' "$locale_line" >> /etc/locale.gen
     fi
-    locale-gen en_US.UTF-8
-    locale -a | grep -Eqi '^en_US\.utf-?8$' \
-        || die "en_US.UTF-8 Locale 生成失败。"
-    update-locale LANG=en_US.UTF-8
+    locale-gen "$SYSTEM_LOCALE"
+    locale -a | grep -Eqi "^${SYSTEM_LOCALE//./\\.}$|^${SYSTEM_LOCALE//./\\.}\.utf-?8$" \
+        || die "$SYSTEM_LOCALE Locale 生成失败。"
+    update-locale LANG="$SYSTEM_LOCALE"
     systemctl enable --now chrony.service
     chronyc tracking || warn "chrony 尚未完成首次时间同步，可稍后运行 chronyc tracking 检查。"
 }
@@ -491,18 +803,18 @@ configure_firewall_files() {
     local firewall_is_new=false
     if [[ ! -e "$FIREWALL_CONFIG" ]]; then
         firewall_is_new=true
-        install_content "$FIREWALL_CONFIG" 0644 <<'EOF'
+        install_content "$FIREWALL_CONFIG" 0644 <<EOF
 # Managed by vps-init.sh. 仅填写以空格分隔的数字端口。
 # SSH 端口会从 sshd 配置动态探测，不需要写入下面的列表。
-HOST_IPV4_TCP_PORTS="80 443"
-HOST_IPV4_UDP_PORTS=""
-HOST_IPV6_TCP_PORTS=""
-HOST_IPV6_UDP_PORTS=""
-DOCKER_IPV4_TCP_PORTS="80 443"
-DOCKER_IPV4_UDP_PORTS=""
-DOCKER_IPV6_TCP_PORTS=""
-DOCKER_IPV6_UDP_PORTS=""
-PUBLIC_INTERFACES=""
+HOST_IPV4_TCP_PORTS="${FIREWALL_HOST_IPV4_TCP_PORTS}"
+HOST_IPV4_UDP_PORTS="${FIREWALL_HOST_IPV4_UDP_PORTS}"
+HOST_IPV6_TCP_PORTS="${FIREWALL_HOST_IPV6_TCP_PORTS}"
+HOST_IPV6_UDP_PORTS="${FIREWALL_HOST_IPV6_UDP_PORTS}"
+DOCKER_IPV4_TCP_PORTS="${FIREWALL_DOCKER_IPV4_TCP_PORTS}"
+DOCKER_IPV4_UDP_PORTS="${FIREWALL_DOCKER_IPV4_UDP_PORTS}"
+DOCKER_IPV6_TCP_PORTS="${FIREWALL_DOCKER_IPV6_TCP_PORTS}"
+DOCKER_IPV6_UDP_PORTS="${FIREWALL_DOCKER_IPV6_UDP_PORTS}"
+PUBLIC_INTERFACES="${FIREWALL_PUBLIC_INTERFACES}"
 EOF
     else
         info "保留已有防火墙配置: $FIREWALL_CONFIG"
@@ -895,6 +1207,11 @@ prepare_service_root() {
 
 deploy_npm() {
     set_step "部署 Nginx Proxy Manager"
+    if ! "$DEPLOY_NPM"; then
+        info "按配置跳过 Nginx Proxy Manager 部署。"
+        return 0
+    fi
+
     local candidate
     if [[ ! -e "$NPM_COMPOSE_FILE" ]]; then
         for candidate in "${NPM_DIR}/docker-compose.yml" "${NPM_DIR}/docker-compose.yaml"; do
@@ -967,19 +1284,25 @@ print_final_status() {
 
     printf '\n\033[1;36m========== 初始化完成 ==========\033[0m\n'
     printf '日志: %s\n' "$LOG_FILE"
-    printf 'NPM:  %s\n' "$NPM_COMPOSE_FILE"
-    printf '网络: %s（需要反代的容器加入此外部网络）\n' "$PROXY_NETWORK"
+    if "$DEPLOY_NPM"; then
+        printf 'NPM:  %s\n' "$NPM_COMPOSE_FILE"
+        printf '网络: %s（需要反代的容器加入此外部网络）\n' "$PROXY_NETWORK"
+    else
+        printf 'NPM:  本次已跳过部署\n'
+    fi
     printf '状态: docker=%s, fail2ban=%s, chrony=%s\n' \
         "$(systemctl is-active docker.service)" \
         "$(systemctl is-active fail2ban.service)" \
         "$(systemctl is-active chrony.service)"
 
-    cat <<'EOF'
+    if "$DEPLOY_NPM"; then
+        cat <<'EOF'
 
 NPM 管理页面没有暴露到公网。请在本地另开终端建立 SSH 隧道：
   ssh -L 8081:127.0.0.1:81 <SSH用户>@<VPS地址>
 然后在本地浏览器打开 http://127.0.0.1:8081，并完成首次管理员向导。
 EOF
+    fi
 
     printf '\n服务商防火墙建议: 入站仅放行当前 SSH TCP 端口、TCP 80、TCP 443 和必要 ICMP；出站允许。\n'
     if [[ "$TARGET_USER" != "root" ]]; then
@@ -994,11 +1317,153 @@ EOF
     printf '\033[1;33m尚未配置备份；NPM 的 data 与 letsencrypt 目录目前只有 VPS 本地副本。\033[0m\n'
 }
 
-main() {
+create_or_update_admin_user() {
+    set_step "创建或更新 SSH 管理员用户"
+    if id "$POST_INIT_ADMIN_USER" >/dev/null 2>&1; then
+        info "用户已存在: $POST_INIT_ADMIN_USER"
+    else
+        adduser --disabled-password --gecos "" "$POST_INIT_ADMIN_USER"
+        info "已创建用户: $POST_INIT_ADMIN_USER"
+    fi
+
+    usermod -aG sudo "$POST_INIT_ADMIN_USER"
+    if getent group docker >/dev/null 2>&1; then
+        usermod -aG docker "$POST_INIT_ADMIN_USER"
+        info "已加入 docker 组: $POST_INIT_ADMIN_USER"
+    else
+        info "docker 组不存在，已跳过 docker 组授权"
+    fi
+}
+
+install_admin_pubkey() {
+    set_step "安装 SSH 公钥"
+
+    local home_dir ssh_dir auth_file primary_group
+    home_dir="$(getent passwd "$POST_INIT_ADMIN_USER" | awk -F: '{print $6}')"
+    [[ -n "$home_dir" ]] || die "无法确定用户 $POST_INIT_ADMIN_USER 的主目录"
+
+    primary_group="$(id -gn "$POST_INIT_ADMIN_USER")"
+    ssh_dir="$home_dir/.ssh"
+    auth_file="$ssh_dir/authorized_keys"
+
+    install -d -m 0700 -o "$POST_INIT_ADMIN_USER" -g "$primary_group" "$ssh_dir"
+    touch "$auth_file"
+    chown "$POST_INIT_ADMIN_USER:$primary_group" "$auth_file"
+    chmod 0600 "$auth_file"
+
+    if grep -Fqx "$POST_INIT_SSH_PUBKEY" "$auth_file"; then
+        info "公钥已存在: $auth_file"
+    else
+        printf '%s\n' "$POST_INIT_SSH_PUBKEY" >> "$auth_file"
+        info "已写入公钥: $auth_file"
+    fi
+}
+
+confirm_before_lockdown() {
+    set_step "SSH 锁定前确认"
+
+    cat <<'EOF'
+重要提示:
+1) 保持当前 root 会话不断开。
+2) 在本地另开终端先验证新用户公钥登录：
+   ssh -p <PORT> <ADMIN_USER>@<VPS_IP>
+3) 在新会话验证 sudo:
+   sudo whoami
+
+输入 YES 后才会执行 SSH 锁定（禁用 root 和密码登录）。
+EOF
+
+    if "$ASSUME_YES"; then
+        info "检测到 --yes，已跳过人工确认。"
+        return 0
+    fi
+
+    local answer
+    read -r -p "输入 YES 继续: " answer
+    [[ "$answer" == "YES" ]] || die "用户取消 SSH 锁定。"
+}
+
+apply_ssh_lockdown() {
+    set_step "应用 SSH 锁定配置"
+
+    local ssh_hardening_file backup_path had_previous=false
+    ssh_hardening_file="/etc/ssh/sshd_config.d/99-local-hardening.conf"
+    backup_path="$(mktemp)"
+
+    if [[ -e "$ssh_hardening_file" ]]; then
+        cp -a -- "$ssh_hardening_file" "$backup_path"
+        had_previous=true
+        info "已备份现有文件: $ssh_hardening_file"
+    fi
+
+    sshd -t
+
+    cat > "$ssh_hardening_file" <<'EOF'
+# Managed by vps-init.sh (harden-ssh)
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+ChallengeResponseAuthentication no
+UsePAM yes
+X11Forwarding no
+MaxAuthTries 3
+EOF
+
+    if ! sshd -t; then
+        if "$had_previous"; then
+            install -m 0644 -o root -g root "$backup_path" "$ssh_hardening_file"
+        else
+            rm -f -- "$ssh_hardening_file"
+        fi
+        rm -f "$backup_path"
+        die "新 SSH 配置未通过校验，已回滚。"
+    fi
+
+    rm -f "$backup_path"
+    systemctl reload ssh.service
+    info "SSH 已重载。"
+}
+
+run_harden_ssh_flow() {
+    command_exists adduser || die "缺少 adduser 命令"
+    command_exists usermod || die "缺少 usermod 命令"
+    command_exists getent || die "缺少 getent 命令"
+    command_exists sshd || die "缺少 sshd 命令"
+    command_exists systemctl || die "缺少 systemctl 命令"
+
+    if [[ -z "$POST_INIT_ADMIN_USER" ]]; then
+        [[ -t 0 ]] || die "未指定管理员用户名，且当前不是交互终端。"
+        prompt_admin_user
+    fi
+    if [[ -z "$POST_INIT_SSH_PUBKEY" ]]; then
+        [[ -t 0 ]] || die "未指定 SSH 公钥，且当前不是交互终端。"
+        prompt_pubkey
+    fi
+
+    create_or_update_admin_user
+    install_admin_pubkey
+    confirm_before_lockdown
+    apply_ssh_lockdown
+
+    set_step "SSH 锁定完成检查"
+    sshd -T 2>/dev/null | grep -E '^(pubkeyauthentication|passwordauthentication|kbdinteractiveauthentication|permitrootlogin|maxauthtries|x11forwarding) '
+}
+
+run_init() {
     printf 'Personal VPS initializer v%s\n' "$SCRIPT_VERSION"
     printf '开始时间 (UTC): %s\n' "$(date -u --iso-8601=seconds)"
+    if [[ -n "$CONFIG_FILE" ]]; then
+        load_config_file "$CONFIG_FILE"
+    elif ! "$ASSUME_YES"; then
+        interactive_wizard
+    fi
+
     check_environment
     show_summary
+    if [[ -n "$WRITE_CONFIG_FILE" ]]; then
+        write_config_file "$WRITE_CONFIG_FILE"
+    fi
     configure_swap
     upgrade_and_install_packages
     configure_zsh
@@ -1012,7 +1477,21 @@ main() {
     configure_docker_daemon
     verify_docker
     deploy_npm
+    if "$POST_INIT_SSH_LOCKDOWN"; then
+        run_harden_ssh_flow
+    fi
     print_final_status
+}
+
+main() {
+    parse_args "$@"
+    refresh_paths
+
+    if [[ "$SUBCOMMAND" == "harden-ssh" ]]; then
+        run_harden_ssh_flow
+    else
+        run_init
+    fi
 }
 
 main "$@"
